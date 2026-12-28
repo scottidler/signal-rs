@@ -240,7 +240,7 @@ fn decode_content_data_message_round_trips_through_build_one_to_one() {
     let ts = 1_700_000_000_123_u64;
     let plaintext = build_one_to_one_content(body, ts, &[]);
 
-    let (env_opt, peer_pk) = decode_content(&plaintext, ACI, 1, ts);
+    let (env_opt, peer_pk) = decode_content(&plaintext, ACI, 1, ts).unwrap();
     let env = env_opt.expect("DataMessage Content decodes");
     // build_one_to_one_content does not set profile_key, so we expect None.
     assert!(peer_pk.is_none(), "no profile_key was set in the build helper");
@@ -271,6 +271,7 @@ fn decode_content_sync_sent_round_trips_through_build_sync_self() {
     // SelfSync remapping is done by process_envelope, not decode_content,
     // so here we expect Recipient::Aci(own) (the raw destination string).
     let env = decode_content(&plaintext, ACI, 1, ts)
+        .unwrap()
         .0
         .expect("SyncMessage Content decodes");
     let PubEnvelope::SyncMessage(PubSyncMessage::Sent {
@@ -302,7 +303,10 @@ fn decode_content_typing_message_surfaces_typing_variant() {
         ..Default::default()
     };
     let plaintext = content.encode_to_vec();
-    let env = decode_content(&plaintext, ACI, 1, 0).0.expect("Typing surfaces");
+    let env = decode_content(&plaintext, ACI, 1, 0)
+        .unwrap()
+        .0
+        .expect("Typing surfaces");
     let PubEnvelope::Typing { started, timestamp, .. } = env else {
         panic!("expected Envelope::Typing");
     };
@@ -322,7 +326,10 @@ fn decode_content_receipt_message_surfaces_receipt_variant_with_kind() {
         ..Default::default()
     };
     let plaintext = content.encode_to_vec();
-    let env = decode_content(&plaintext, ACI, 1, 0).0.expect("Receipt surfaces");
+    let env = decode_content(&plaintext, ACI, 1, 0)
+        .unwrap()
+        .0
+        .expect("Receipt surfaces");
     let PubEnvelope::Receipt {
         receipt_kind,
         timestamps,
@@ -352,6 +359,7 @@ fn decode_content_edit_message_surfaces_edit_variant() {
     };
     let plaintext = content.encode_to_vec();
     let env = decode_content(&plaintext, ACI, 1, 1_800_000_000)
+        .unwrap()
         .0
         .expect("Edit surfaces");
     let PubEnvelope::Edit {
@@ -377,7 +385,7 @@ fn decode_content_call_message_surfaces_call_variant_with_raw_bytes() {
         ..Default::default()
     };
     let plaintext = content.encode_to_vec();
-    let env = decode_content(&plaintext, ACI, 1, 0).0.expect("Call surfaces");
+    let env = decode_content(&plaintext, ACI, 1, 0).unwrap().0.expect("Call surfaces");
     assert!(matches!(env, PubEnvelope::Call { .. }));
 }
 
@@ -399,6 +407,7 @@ fn decode_content_sync_read_surfaces_sync_read_variant() {
     };
     let plaintext = content.encode_to_vec();
     let env = decode_content(&plaintext, ACI, 1, 0)
+        .unwrap()
         .0
         .expect("SyncMessage::Read surfaces");
     let PubEnvelope::SyncMessage(PubSyncMessage::Read { reads }) = env else {
@@ -427,7 +436,7 @@ fn decode_content_surfaces_peer_profile_key_from_data_message() {
         ..Default::default()
     };
     let plaintext = content.encode_to_vec();
-    let (env, peer_pk) = decode_content(&plaintext, ACI, 1, 1_800_000_000);
+    let (env, peer_pk) = decode_content(&plaintext, ACI, 1, 1_800_000_000).unwrap();
     assert!(env.is_some(), "DataMessage decodes");
     assert_eq!(peer_pk, Some(pk));
 }
@@ -442,7 +451,7 @@ fn decode_content_does_not_surface_profile_key_from_sync_sent() {
     let own = "+15555550100";
     let ts = 1_900_000_000_u64;
     let plaintext = build_sync_self_content(body, own, ts, &[]);
-    let (_, peer_pk) = decode_content(&plaintext, ACI, 1, ts);
+    let (_, peer_pk) = decode_content(&plaintext, ACI, 1, ts).unwrap();
     assert!(
         peer_pk.is_none(),
         "SyncMessage::Sent must not surface a peer profile_key"
@@ -455,13 +464,13 @@ fn decode_content_returns_none_for_empty_content() {
     // synthesize a DataMessage/SyncMessage from nothing.
     use prost::Message as _;
     let plaintext = proto::Content::default().encode_to_vec();
-    assert!(decode_content(&plaintext, ACI, 1, 1_700_000_000).0.is_none());
+    assert!(decode_content(&plaintext, ACI, 1, 1_700_000_000).unwrap().0.is_none());
 }
 
 #[test]
-fn decode_content_returns_none_on_undecodable_bytes() {
+fn decode_content_errors_on_undecodable_bytes() {
     let plaintext = b"this is not a valid protobuf";
-    assert!(decode_content(plaintext, ACI, 1, 0).0.is_none());
+    assert!(decode_content(plaintext, ACI, 1, 0).is_err());
 }
 
 #[test]
@@ -635,7 +644,7 @@ fn build_typing_content_round_trips_through_decode_content_as_typing_envelope() 
     // build_typing_content blob as Envelope::Typing.
     let ts = 1_700_000_000_333_u64;
     let bytes = build_typing_content(true, ts);
-    let env = decode_content(&bytes, ACI, 1, ts).0.expect("Typing decodes");
+    let env = decode_content(&bytes, ACI, 1, ts).unwrap().0.expect("Typing decodes");
     let PubEnvelope::Typing { started, timestamp, .. } = env else {
         panic!("expected Envelope::Typing");
     };
@@ -813,7 +822,7 @@ fn decode_content_strips_padding_before_protobuf_decode() {
     padded.push(0x80);
     padded.extend_from_slice(&[0u8; 23]);
 
-    let (env_opt, _) = decode_content(&padded, ACI, 1, ts);
+    let (env_opt, _) = decode_content(&padded, ACI, 1, ts).unwrap();
     let env = env_opt.expect("Content decodes after padding strip");
     let PubEnvelope::DataMessage { body: env_body, .. } = env else {
         panic!("expected Envelope::DataMessage, got something else");
@@ -898,6 +907,7 @@ fn decode_sync_read_falls_back_to_sender_aci_binary_when_string_is_empty() {
     };
     let plaintext = content.encode_to_vec();
     let env = decode_content(&plaintext, ACI, 1, 0)
+        .unwrap()
         .0
         .expect("SyncMessage::Read decodes");
     let PubEnvelope::SyncMessage(PubSyncMessage::Read { reads }) = env else {
@@ -946,6 +956,7 @@ fn decode_sync_sent_falls_back_to_destination_service_id_binary_when_string_is_e
     // is the unmapped Recipient::Aci(...) - the important thing is that
     // it is NOT None.
     let env = decode_content(&plaintext, "6e9d7b6f-8b7f-437f-9990-4f4682a6665c", 1, ts)
+        .unwrap()
         .0
         .expect("SyncMessage::Sent decodes");
     let PubEnvelope::SyncMessage(PubSyncMessage::Sent { destination, body, .. }) = env else {
@@ -1005,6 +1016,19 @@ mod inbound {
         seed: u64,
         body: &str,
     ) -> Vec<u8> {
+        let mut plaintext = crate::client::send::build_sync_self_content(body, OWN_ACI, 42, &[]);
+        plaintext.push(0x80);
+        encrypt_to(client, batch, from, to, seed, &plaintext).await
+    }
+
+    async fn encrypt_to(
+        client: &Client,
+        batch: &GeneratedBatch,
+        from: &str,
+        to: &str,
+        seed: u64,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let own_identity = client.store().load_identity().await.unwrap().identity_keypair;
         let mut phone = InMemSignalProtocolStore::new(IdentityKeyPair::generate(&mut rng), 7).unwrap();
@@ -1035,10 +1059,8 @@ mod inbound {
         )
         .await
         .unwrap();
-        let mut plaintext = crate::client::send::build_sync_self_content(body, OWN_ACI, 42, &[]);
-        plaintext.push(0x80);
         let ciphertext = message_encrypt(
-            &plaintext,
+            plaintext,
             &there,
             &here,
             &mut phone.session_store,
@@ -1167,5 +1189,154 @@ mod inbound {
         assert_eq!(wire_service_id(Some(""), None), None);
         assert_eq!(wire_service_id(None, Some(&[1, 2, 3])), None);
         assert_eq!(wire_service_id(None, Some(&binary(OWN_PNI))).as_deref(), Some(OWN_PNI));
+    }
+
+    /// Runs one envelope and returns what subscribers were told about it.
+    async fn dropped_by(client: &Client, envelope: &proto::Envelope) -> Vec<DroppedEnvelope> {
+        let mut dropped = client.dropped();
+        let _ = client.process_envelope(&envelope.encode_to_vec()).await;
+        std::iter::from_fn(|| dropped.try_recv().ok()).collect()
+    }
+
+    /// A prekey message whose keys are gone from the store, so it cannot be
+    /// decrypted.
+    async fn unreadable(source: Option<&str>) -> (tempfile::TempDir, Client, proto::Envelope) {
+        let (tmp, client, batch) = linked_client(IdentityKind::Aci).await;
+        let content = note_to_self(&client, &batch, OWN_ACI, OWN_ACI, 10, "lost").await;
+        sqlx::query("DELETE FROM kyber_prekeys")
+            .execute(client.store().pool())
+            .await
+            .unwrap();
+        let wire = binary_envelope(content, source, OWN_ACI);
+        (tmp, client, proto::Envelope::decode(wire.as_slice()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_message_is_reported_with_whose_it_was() {
+        const PEER: &str = "99999999-0000-0000-0000-000000000000";
+        for (source, sender, reason) in [
+            (Some(OWN_ACI), DropSender::OwnAccount, "Kyber"),
+            (Some(PEER), DropSender::Peer, "Kyber"),
+            (None, DropSender::Unknown, "source_service_id"),
+        ] {
+            let (tmp, client, envelope) = unreadable(source).await;
+            let dropped = dropped_by(&client, &envelope).await;
+            assert_eq!(dropped.len(), 1, "{dropped:?}");
+            assert_eq!((dropped[0].sender, dropped[0].sent_at_ms), (sender, 42));
+            assert!(dropped[0].reason.contains(reason), "{dropped:?}");
+            drop(tmp);
+        }
+    }
+
+    /// The ways a changed wire format would lose a message with no error.
+    #[tokio::test]
+    async fn a_message_skipped_without_an_error_is_reported_too() {
+        let (tmp, client, envelope) = unreadable(Some(OWN_ACI)).await;
+        let no_content = proto::Envelope {
+            content: None,
+            ..envelope.clone()
+        };
+        let new_type = proto::Envelope {
+            r#type: Some(99),
+            ..envelope
+        };
+        for (skipped, reason) in [(no_content, "no content"), (new_type, "not supported")] {
+            let dropped = dropped_by(&client, &skipped).await;
+            assert_eq!(dropped.len(), 1, "{reason}: {dropped:?}");
+            assert_eq!(dropped[0].sender, DropSender::Unknown);
+            assert!(dropped[0].reason.contains(reason), "{dropped:?}");
+        }
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn bytes_that_are_no_envelope_are_reported() {
+        let (tmp, client, _) = linked_client(IdentityKind::Aci).await;
+        let mut dropped = client.dropped();
+        assert!(client.process_envelope(&[0xff; 8]).await.is_err());
+        let report = dropped.try_recv().unwrap();
+        assert_eq!((report.sender, report.sent_at_ms), (DropSender::Unknown, 0));
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn neither_a_readable_message_nor_a_receipt_is_reported() {
+        let (tmp, client, batch) = linked_client(IdentityKind::Aci).await;
+        let content = note_to_self(&client, &batch, OWN_ACI, OWN_ACI, 10, "fine").await;
+        let wire = binary_envelope(content, Some(OWN_ACI), OWN_ACI);
+        let message = proto::Envelope::decode(wire.as_slice()).unwrap();
+        let receipt = proto::Envelope {
+            r#type: Some(proto::envelope::Type::ServerDeliveryReceipt as i32),
+            content: None,
+            ..message.clone()
+        };
+        assert_eq!(dropped_by(&client, &receipt).await, []);
+        assert_eq!(dropped_by(&client, &message).await, []);
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn content_that_does_not_decode_is_reported() {
+        let (tmp, client, batch) = linked_client(IdentityKind::Aci).await;
+        let content = encrypt_to(&client, &batch, OWN_ACI, OWN_ACI, 10, &[0xff, 0xff, 0x80]).await;
+        let wire = binary_envelope(content, Some(OWN_ACI), OWN_ACI);
+        let dropped = dropped_by(&client, &proto::Envelope::decode(wire.as_slice()).unwrap()).await;
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].sender, DropSender::OwnAccount);
+        assert!(dropped[0].reason.contains("content decode failed"), "{dropped:?}");
+        drop(tmp);
+    }
+
+    /// A peer's message with a certificate that is refused must not read as
+    /// one whose sender is unknown.
+    #[tokio::test]
+    async fn a_refused_sender_certificate_still_names_a_peer() {
+        use libsignal_protocol::{
+            ContentHint, IdentityKeyStore, KeyPair, SenderCertificate, ServerCertificate, Timestamp,
+            UnidentifiedSenderMessageContent, sealed_sender_encrypt_from_usmc,
+        };
+        let (tmp, client, _) = linked_client(IdentityKind::Aci).await;
+        let mut rng = ChaCha20Rng::seed_from_u64(5);
+        let root = KeyPair::generate(&mut rng);
+        let server = KeyPair::generate(&mut rng);
+        let peer = IdentityKeyPair::generate(&mut rng);
+        let server_cert = ServerCertificate::new(1, server.public_key, &root.private_key, &mut rng).unwrap();
+        let cert = SenderCertificate::new(
+            "99999999-0000-0000-0000-000000000000".to_string(),
+            None,
+            *peer.public_key(),
+            DeviceId::new(1).unwrap(),
+            Timestamp::from_epoch_millis(1),
+            server_cert,
+            &server.private_key,
+            &mut rng,
+        )
+        .unwrap();
+        let usmc = UnidentifiedSenderMessageContent::new(
+            CiphertextMessageType::PreKey,
+            cert,
+            vec![1],
+            ContentHint::Default,
+            None,
+        )
+        .unwrap();
+        let mut store = InMemSignalProtocolStore::new(peer, 3).unwrap();
+        let here = ProtocolAddress::new(OWN_ACI.into(), DeviceId::new(OWN_DEVICE as u8).unwrap());
+        let own = client.store().load_identity().await.unwrap().identity_keypair;
+        store.save_identity(&here, own.identity_key()).await.unwrap();
+        let sealed = sealed_sender_encrypt_from_usmc(&here, &usmc, &store.identity_store, &mut rng)
+            .await
+            .unwrap();
+        let envelope = proto::Envelope {
+            r#type: Some(proto::envelope::Type::UnidentifiedSender as i32),
+            destination_service_id_binary: Some(binary(OWN_ACI)),
+            content: Some(sealed),
+            ..Default::default()
+        };
+        let dropped = dropped_by(&client, &envelope).await;
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].sender, DropSender::Peer);
+        assert!(dropped[0].reason.contains("certificate"), "{dropped:?}");
+        drop(tmp);
     }
 }

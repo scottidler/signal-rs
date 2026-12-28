@@ -18,6 +18,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use crate::crypto::provisioning::proto;
+use crate::dropped::{DropSender, DroppedEnvelope};
 use crate::envelope::Envelope;
 use crate::net::{self, Environment as NetEnv, NetError};
 use crate::storage::{Identity, LinkStatus, SqliteStore, Store, StoreError};
@@ -133,6 +134,7 @@ struct ClientInner {
     store: SqliteStore,
     identity: Identity,
     receive_tx: broadcast::Sender<Envelope>,
+    dropped_tx: broadcast::Sender<DroppedEnvelope>,
 }
 
 impl Client {
@@ -154,6 +156,7 @@ impl Client {
         }
 
         let (receive_tx, _) = broadcast::channel(RECEIVE_CHANNEL_CAPACITY);
+        let (dropped_tx, _) = broadcast::channel(RECEIVE_CHANNEL_CAPACITY);
         info!(
             "Client::open: opened state_dir={} account={} device_id={}",
             state_dir.display(),
@@ -165,6 +168,7 @@ impl Client {
                 store,
                 identity,
                 receive_tx,
+                dropped_tx,
             }),
         })
     }
@@ -181,6 +185,12 @@ impl Client {
     /// stream; the stream resumes from the next available envelope.
     pub fn receive(&self) -> broadcast::Receiver<Envelope> {
         self.inner.receive_tx.subscribe()
+    }
+
+    /// Subscribe to the inbound messages this client could not read. Same
+    /// channel semantics as [`Self::receive`].
+    pub fn dropped(&self) -> broadcast::Receiver<DroppedEnvelope> {
+        self.inner.dropped_tx.subscribe()
     }
 
     /// Returns a clone of the underlying store, intended for callers
@@ -322,6 +332,29 @@ impl Client {
         Ok(conn)
     }
 
+    /// [`Self::decrypt_envelope`], reporting a failure to [`Self::dropped`].
+    async fn process_envelope(&self, envelope_bytes: &[u8]) -> Result<Option<Envelope>, ReceiveError> {
+        let mut origin = Origin {
+            sender: DropSender::Unknown,
+            sent_at_ms: 0,
+        };
+        let result = self.decrypt_envelope(envelope_bytes, &mut origin).await;
+        if let Err(e) = &result {
+            self.report_drop(origin, e.to_string());
+        }
+        result
+    }
+
+    fn report_drop(&self, origin: Origin, reason: String) {
+        debug!("report_drop: origin={origin:?} reason={reason}");
+        // An error only means nobody subscribed.
+        let _ = self.inner.dropped_tx.send(DroppedEnvelope {
+            sender: origin.sender,
+            sent_at_ms: origin.sent_at_ms,
+            reason,
+        });
+    }
+
     /// Decode one envelope's ciphertext, decrypt it through libsignal-
     /// protocol's session cipher in a single `sqlx::Transaction` via
     /// the per-trait `TxStore` sub-stores, commit, then broadcast.
@@ -334,19 +367,32 @@ impl Client {
     /// - Decrypt failures (Bad MAC, unknown prekey, identity mismatch)
     ///   return Err here and the receive loop logs WARN and drops the
     ///   envelope without disconnecting.
-    async fn process_envelope(&self, envelope_bytes: &[u8]) -> Result<Option<Envelope>, ReceiveError> {
-        debug!("process_envelope: envelope_len={}", envelope_bytes.len());
+    ///
+    /// `origin` is filled in as it is read, so it is right for a failure at
+    /// any step.
+    async fn decrypt_envelope(
+        &self,
+        envelope_bytes: &[u8],
+        origin: &mut Origin,
+    ) -> Result<Option<Envelope>, ReceiveError> {
+        debug!("decrypt_envelope: envelope_len={}", envelope_bytes.len());
         let wire = proto::Envelope::decode(envelope_bytes).map_err(|e| {
             ReceiveError::Signal(libsignal_protocol::SignalProtocolError::InvalidArgument(format!(
                 "envelope decode: {e}"
             )))
         })?;
 
+        origin.sent_at_ms = wire.client_timestamp.unwrap_or(0);
+
         let envelope_type = wire.r#type();
         let content = match wire.content.as_deref() {
             Some(c) if !c.is_empty() => c,
             _ => {
-                debug!("process_envelope: envelope has no content (type={envelope_type:?}); skipping");
+                debug!("decrypt_envelope: envelope has no content (type={envelope_type:?}); skipping");
+                // Only a server receipt has no content by design.
+                if envelope_type != proto::envelope::Type::ServerDeliveryReceipt {
+                    self.report_drop(*origin, format!("envelope of type {envelope_type:?} has no content"));
+                }
                 return Ok(None);
             }
         };
@@ -371,7 +417,7 @@ impl Client {
         let local_device_id = device_id_from_u32(self.inner.identity.device_id)?;
         let local_address = ProtocolAddress::new(local_service_id.clone(), local_device_id);
         debug!(
-            "process_envelope: routed identity_kind={:?} local_address={}",
+            "decrypt_envelope: routed identity_kind={:?} local_address={}",
             identity_kind, local_address
         );
 
@@ -404,14 +450,20 @@ impl Client {
                     wire.source_service_id_binary.as_deref(),
                 )
                 .ok_or(ReceiveError::MissingCredential("source_service_id"))?;
+                origin.sender = drop_sender(&source_service_id, &local_aci);
                 let source_device = wire.source_device_id.unwrap_or(1);
                 let remote_address =
                     ProtocolAddress::new(source_service_id.clone(), device_id_from_u32(source_device)?);
                 Some((source_service_id, ciphertext, remote_address))
             }
             proto::envelope::Type::UnidentifiedSender => {
-                debug!("process_envelope: UNIDENTIFIED_SENDER envelope; unwrapping USMC");
+                debug!("decrypt_envelope: UNIDENTIFIED_SENDER envelope; unwrapping USMC");
                 let usmc = libsignal_protocol::sealed_sender_decrypt_to_usmc(content, &identity).await?;
+
+                // Read before the certificate is validated: an expired one still
+                // has to be told apart from the account's own messages, and the
+                // claim goes nowhere but the drop report.
+                origin.sender = drop_sender(usmc.sender()?.sender_uuid()?, &local_aci);
 
                 let validation_time = libsignal_protocol::Timestamp::from_epoch_millis(now_millis());
                 crate::crypto::sealed::validate_against_trust_roots(
@@ -429,7 +481,7 @@ impl Client {
                 // dropping the envelope rather than reprocessing our own message.
                 if sender_uuid == local_service_id && sender_device_id == local_device_id {
                     debug!(
-                        "process_envelope: sealed-sender self-send (sender_uuid={} device_id={}); dropping",
+                        "decrypt_envelope: sealed-sender self-send (sender_uuid={} device_id={}); dropping",
                         sender_uuid, sender_device_id
                     );
                     return Ok(None);
@@ -443,7 +495,11 @@ impl Client {
                         CiphertextMessage::PreKeySignalMessage(PreKeySignalMessage::try_from(usmc.contents()?)?)
                     }
                     other => {
-                        warn!("process_envelope: sealed-sender inner msg_type {other:?} not supported in v1; dropping");
+                        warn!("decrypt_envelope: sealed-sender inner msg_type {other:?} not supported in v1; dropping");
+                        self.report_drop(
+                            *origin,
+                            format!("sealed-sender message type {other:?} is not supported"),
+                        );
                         return Ok(None);
                     }
                 };
@@ -451,7 +507,8 @@ impl Client {
                 Some((sender_uuid, inner_ciphertext, remote_address))
             }
             other => {
-                debug!("process_envelope: ignoring envelope type {other:?} for v0.1");
+                debug!("decrypt_envelope: ignoring envelope type {other:?} for v0.1");
+                self.report_drop(*origin, format!("envelope type {other:?} is not supported"));
                 None
             }
         };
@@ -482,7 +539,17 @@ impl Client {
 
         let timestamp = wire.client_timestamp.unwrap_or(0);
         let source_device: u32 = remote_address.device_id().into();
-        let (mut decoded, peer_profile_key) = decode_content(&plaintext, &source_service_id, source_device, timestamp);
+        let (mut decoded, peer_profile_key) =
+            match decode_content(&plaintext, &source_service_id, source_device, timestamp) {
+                Ok(content) => content,
+                // Not an `Err`: the ratchet has moved on, so a redelivery could
+                // never be decrypted again.
+                Err(e) => {
+                    warn!("decrypt_envelope: content decode failed: {e}");
+                    self.report_drop(*origin, format!("content decode failed: {e}"));
+                    return Ok(None);
+                }
+            };
 
         // Persist any peer profile_key carried inline on the inbound
         // DataMessage. The outbound sealed-sender path consults this
@@ -494,7 +561,7 @@ impl Client {
             && source_service_id != local_aci
             && let Err(e) = self.inner.store.set_peer_profile_key(&source_service_id, &pk).await
         {
-            warn!("process_envelope: failed to persist peer profile_key for {source_service_id}: {e}");
+            warn!("decrypt_envelope: failed to persist peer profile_key for {source_service_id}: {e}");
         }
 
         // Remap SyncMessage::Sent destination to Recipient::SelfSync when
@@ -511,6 +578,21 @@ impl Client {
         }
 
         Ok(decoded)
+    }
+}
+
+/// Where an inbound envelope came from, as far as it has been read.
+#[derive(Debug, Clone, Copy)]
+struct Origin {
+    sender: DropSender,
+    sent_at_ms: u64,
+}
+
+fn drop_sender(service_id: &str, local_aci: &str) -> DropSender {
+    if service_id == local_aci {
+        DropSender::OwnAccount
+    } else {
+        DropSender::Peer
     }
 }
 
@@ -627,7 +709,7 @@ fn decode_content(
     source: &str,
     source_device: u32,
     timestamp: u64,
-) -> (Option<Envelope>, Option<Vec<u8>>) {
+) -> Result<(Option<Envelope>, Option<Vec<u8>>), prost::DecodeError> {
     use crate::envelope::{Envelope as PubEnvelope, ReceiptKind};
     use prost::Message as _;
 
@@ -641,16 +723,10 @@ fn decode_content(
 
     let unpadded = strip_signal_padding(plaintext);
 
-    let content = match proto::Content::decode(unpadded) {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("decode_content: prost Content decode failed: {e}");
-            return (None, None);
-        }
-    };
+    let content = proto::Content::decode(unpadded)?;
 
     let Some(inner) = content.content else {
-        return (None, None);
+        return Ok((None, None));
     };
     let source_recipient = service_id_to_recipient(source);
 
@@ -726,7 +802,7 @@ fn decode_content(
             })
         }
     };
-    (envelope, peer_profile_key)
+    Ok((envelope, peer_profile_key))
 }
 
 /// Classify a wire `source_service_id` / `destination_service_id` string

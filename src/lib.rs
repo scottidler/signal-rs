@@ -15,6 +15,8 @@
 //! - [`Envelope`] / [`SyncMessage`] / [`Recipient`] / [`ReceiptKind`] /
 //!   [`ReadReceipt`] / [`AttachmentPointer`] - what `Client::receive`
 //!   yields. JSON-serializable for line-delimited stdout consumption.
+//! - [`DroppedEnvelope`] / [`DropSender`] - what `Client::dropped` yields:
+//!   the inbound messages that could not be read.
 //! - [`SqliteStore`] / [`Store`] / [`TxStore`] - storage backends.
 //! - [`link`], [`finalize_link`], [`persist_provision_message`] -
 //!   provisioning helpers; usable directly by consumers who drive
@@ -26,6 +28,7 @@ pub mod attachment;
 pub mod client;
 pub mod config;
 pub mod crypto;
+pub mod dropped;
 pub mod envelope;
 pub mod link;
 pub mod net;
@@ -33,6 +36,7 @@ pub mod storage;
 
 pub use client::{Client, ClientStatus, OpenError, ReceiveError, SendError, StatusError};
 pub use config::Config;
+pub use dropped::{DropSender, DroppedEnvelope};
 pub use envelope::{AttachmentPointer, Envelope, ReadReceipt, ReceiptKind, Recipient, SyncMessage};
 pub use link::{LinkError, LinkOutcome, finalize_link, mark_linked, persist_provision_message, prepare_link_session};
 pub use storage::{Identity, LinkStatus, SqliteStore, Store, StoreError, TxStore};
