@@ -4,9 +4,10 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use libsignal_protocol::{
-    Direction, GenericSignedPreKey, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, KyberPreKeyId,
-    KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress, PublicKey,
-    SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
+    CiphertextMessageType, Direction, GenericSignedPreKey, IdentityChange, IdentityKey, IdentityKeyPair,
+    IdentityKeyStore, KyberPreKeyId, KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord, PreKeyStore,
+    ProtocolAddress, PublicKey, SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
+    SignedPreKeyStore,
 };
 use log::{debug, trace};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -48,8 +49,13 @@ pub(crate) const SELECT_KYBER_PREKEY_BY_KIND_AND_ID: &str =
     "SELECT record FROM kyber_prekeys WHERE identity_kind = ? AND id = ?";
 pub(crate) const INSERT_KYBER_PREKEY_BY_KIND: &str =
     "INSERT OR REPLACE INTO kyber_prekeys (identity_kind, id, record, used) VALUES (?, ?, ?, 0)";
-pub(crate) const DELETE_KYBER_PREKEY_BY_KIND_AND_ID: &str =
-    "DELETE FROM kyber_prekeys WHERE identity_kind = ? AND id = ?";
+pub(crate) const INSERT_KYBER_BASE_KEY_SEEN: &str =
+    "INSERT OR IGNORE INTO kyber_base_keys_seen (identity_kind, kyber_id, signed_id, base_key) VALUES (?, ?, ?, ?)";
+
+/// The error for a prekey message whose base key already opened a session.
+pub(crate) fn reused_base_key() -> SignalProtocolError {
+    SignalProtocolError::InvalidMessage(CiphertextMessageType::PreKey, "reused base key")
+}
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -794,19 +800,27 @@ impl KyberPreKeyStore for IdentityScopedStore {
     async fn mark_kyber_pre_key_used(
         &mut self,
         kyber_prekey_id: KyberPreKeyId,
-        _ec_prekey_id: SignedPreKeyId,
-        _base_key: &PublicKey,
+        ec_prekey_id: SignedPreKeyId,
+        base_key: &PublicKey,
     ) -> Result<(), SignalProtocolError> {
         let id: u32 = kyber_prekey_id.into();
-        debug!("scoped[{:?}]::mark_kyber_pre_key_used: id={}", self.identity_kind, id);
-        // v0.1 treats all kyber prekeys as one-time (no last-resort
-        // distinction). Mark used by deletion.
-        sqlx::query(DELETE_KYBER_PREKEY_BY_KIND_AND_ID)
+        let signed_id: u32 = ec_prekey_id.into();
+        debug!(
+            "scoped[{:?}]::mark_kyber_pre_key_used: id={} signed_id={}",
+            self.identity_kind, id, signed_id
+        );
+        let inserted = sqlx::query(INSERT_KYBER_BASE_KEY_SEEN)
             .bind(self.identity_kind.as_db_str())
             .bind(id as i64)
+            .bind(signed_id as i64)
+            .bind(base_key.serialize().to_vec())
             .execute(&self.pool)
             .await
-            .map_err(map_sqlx)?;
+            .map_err(map_sqlx)?
+            .rows_affected();
+        if inserted == 0 {
+            return Err(reused_base_key());
+        }
         Ok(())
     }
 }

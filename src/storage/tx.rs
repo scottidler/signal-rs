@@ -64,9 +64,9 @@ use tokio::sync::Mutex;
 
 use crate::crypto::prekeys::IdentityKind;
 use crate::storage::sqlite::{
-    DELETE_KYBER_PREKEY_BY_KIND_AND_ID, DELETE_PREKEY_BY_KIND_AND_ID, INSERT_KYBER_PREKEY_BY_KIND,
-    INSERT_PREKEY_BY_KIND, INSERT_SIGNED_PREKEY_BY_KIND, SELECT_KYBER_PREKEY_BY_KIND_AND_ID,
-    SELECT_PREKEY_BY_KIND_AND_ID, SELECT_SIGNED_PREKEY_BY_KIND_AND_ID,
+    DELETE_PREKEY_BY_KIND_AND_ID, INSERT_KYBER_BASE_KEY_SEEN, INSERT_KYBER_PREKEY_BY_KIND, INSERT_PREKEY_BY_KIND,
+    INSERT_SIGNED_PREKEY_BY_KIND, SELECT_KYBER_PREKEY_BY_KIND_AND_ID, SELECT_PREKEY_BY_KIND_AND_ID,
+    SELECT_SIGNED_PREKEY_BY_KIND_AND_ID, reused_base_key,
 };
 
 /// Shared, async-mutex-guarded handle on the in-flight transaction. The
@@ -594,17 +594,29 @@ async fn mark_kyber_pre_key_used_impl(
     inner: &TxRef,
     identity_kind: IdentityKind,
     kyber_prekey_id: KyberPreKeyId,
+    ec_prekey_id: SignedPreKeyId,
+    base_key: &PublicKey,
 ) -> Result<(), SignalProtocolError> {
     let id: u32 = kyber_prekey_id.into();
-    debug!("TxStore[{:?}]::mark_kyber_pre_key_used: id={}", identity_kind, id);
+    let signed_id: u32 = ec_prekey_id.into();
+    debug!(
+        "TxStore[{:?}]::mark_kyber_pre_key_used: id={} signed_id={}",
+        identity_kind, id, signed_id
+    );
     let mut guard = inner.lock().await;
     let tx = guard.as_mut().ok_or_else(tx_drained)?;
-    sqlx::query(DELETE_KYBER_PREKEY_BY_KIND_AND_ID)
+    let inserted = sqlx::query(INSERT_KYBER_BASE_KEY_SEEN)
         .bind(identity_kind.as_db_str())
         .bind(id as i64)
+        .bind(signed_id as i64)
+        .bind(base_key.serialize().to_vec())
         .execute(&mut **tx)
         .await
-        .map_err(map_sqlx)?;
+        .map_err(map_sqlx)?
+        .rows_affected();
+    if inserted == 0 {
+        return Err(reused_base_key());
+    }
     Ok(())
 }
 
@@ -626,10 +638,10 @@ impl KyberPreKeyStore for TxKyberPreKeyStore {
     async fn mark_kyber_pre_key_used(
         &mut self,
         kyber_prekey_id: KyberPreKeyId,
-        _ec_prekey_id: SignedPreKeyId,
-        _base_key: &PublicKey,
+        ec_prekey_id: SignedPreKeyId,
+        base_key: &PublicKey,
     ) -> Result<(), SignalProtocolError> {
-        mark_kyber_pre_key_used_impl(&self.inner, self.identity_kind, kyber_prekey_id).await
+        mark_kyber_pre_key_used_impl(&self.inner, self.identity_kind, kyber_prekey_id, ec_prekey_id, base_key).await
     }
 }
 

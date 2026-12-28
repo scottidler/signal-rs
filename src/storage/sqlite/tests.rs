@@ -214,15 +214,27 @@ async fn aci_and_pni_kyber_prekey_at_same_id_round_trip_independently() {
     assert_eq!(pni_loaded.serialize().unwrap(), pni_record.serialize().unwrap());
     assert_ne!(aci_loaded.serialize().unwrap(), pni_record.serialize().unwrap());
 
-    // mark-used deletes only the kind's row.
+    // Marking a last-resort key used keeps it, refuses the same base key
+    // again, and leaves the other identity's record of it alone.
     let dummy_ec_id = SignedPreKeyId::from(0u32);
     let base_key = aci_ec.public_key;
     aci_scoped
         .mark_kyber_pre_key_used(id, dummy_ec_id, &base_key)
         .await
         .unwrap();
-    assert!(aci_scoped.get_kyber_pre_key(id).await.is_err());
-    assert!(pni_scoped.get_kyber_pre_key(id).await.is_ok());
+    assert!(aci_scoped.get_kyber_pre_key(id).await.is_ok());
+    assert!(
+        aci_scoped
+            .mark_kyber_pre_key_used(id, dummy_ec_id, &base_key)
+            .await
+            .is_err()
+    );
+    assert!(
+        pni_scoped
+            .mark_kyber_pre_key_used(id, dummy_ec_id, &base_key)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

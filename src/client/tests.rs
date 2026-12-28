@@ -957,3 +957,215 @@ fn decode_sync_sent_falls_back_to_destination_service_id_binary_when_string_is_e
     );
     assert_eq!(body.as_deref(), Some("self-sync"));
 }
+
+// =============================================================================
+// process_envelope: envelopes as Signal-Server sends them today
+// =============================================================================
+
+mod inbound {
+    use super::*;
+    use crate::crypto::prekeys::{GeneratedBatch, IdentityKind, generate_batch, persist_batch};
+    use crate::envelope::{Recipient, SyncMessage};
+    use libsignal_protocol::{
+        CiphertextMessage, DeviceId, GenericSignedPreKey, IdentityKeyPair, InMemSignalProtocolStore, PreKeyBundle,
+        ProtocolAddress, ServiceId, message_encrypt, process_prekey_bundle,
+    };
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    const OWN_ACI: &str = "11111111-2222-3333-4444-555555555555";
+    const OWN_PNI: &str = "PNI:66666666-7777-8888-9999-aaaaaaaaaaaa";
+    const OWN_DEVICE: u32 = 2;
+
+    fn binary(service_id: &str) -> Vec<u8> {
+        ServiceId::parse_from_service_id_string(service_id)
+            .unwrap()
+            .service_id_binary()
+    }
+
+    /// A linked client with one uploaded-and-persisted prekey batch.
+    async fn linked_client(kind: IdentityKind) -> (tempfile::TempDir, Client, GeneratedBatch) {
+        let (tmp, store) = linked_state_dir().await;
+        store.set_device_id(OWN_DEVICE).await.unwrap();
+        store.set_pni_registration_id(9).await.unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        let batch = generate_batch(&mut rng, &store, kind, 1).await.unwrap();
+        persist_batch(&store, &batch, kind).await.unwrap();
+        let client = Client::open(tmp.path()).await.unwrap();
+        (tmp, client, batch)
+    }
+
+    /// Opens a new session to the batch's last-resort key and encrypts
+    /// `body` as a Note-to-Self sync from the primary device.
+    async fn note_to_self(
+        client: &Client,
+        batch: &GeneratedBatch,
+        from: &str,
+        to: &str,
+        seed: u64,
+        body: &str,
+    ) -> Vec<u8> {
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let own_identity = client.store().load_identity().await.unwrap().identity_keypair;
+        let mut phone = InMemSignalProtocolStore::new(IdentityKeyPair::generate(&mut rng), 7).unwrap();
+        let here = ProtocolAddress::new(from.into(), DeviceId::new(1).unwrap());
+        let there = ProtocolAddress::new(to.into(), DeviceId::new(OWN_DEVICE as u8).unwrap());
+        let bundle = PreKeyBundle::new(
+            8,
+            DeviceId::new(OWN_DEVICE as u8).unwrap(),
+            None,
+            batch.signed_prekey_id.into(),
+            batch.signed_record.public_key().unwrap(),
+            batch.signed_record.signature().unwrap(),
+            batch.kyber_prekey_id.into(),
+            batch.kyber_record.public_key().unwrap(),
+            batch.kyber_record.signature().unwrap(),
+            *own_identity.identity_key(),
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now();
+        process_prekey_bundle(
+            &there,
+            &here,
+            &mut phone.session_store,
+            &mut phone.identity_store,
+            &bundle,
+            now,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+        let mut plaintext = crate::client::send::build_sync_self_content(body, OWN_ACI, 42, &[]);
+        plaintext.push(0x80);
+        let ciphertext = message_encrypt(
+            &plaintext,
+            &there,
+            &here,
+            &mut phone.session_store,
+            &mut phone.identity_store,
+            now,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ciphertext, CiphertextMessage::PreKeySignalMessage(_)));
+        ciphertext.serialize().to_vec()
+    }
+
+    fn binary_envelope(content: Vec<u8>, source: Option<&str>, destination: &str) -> Vec<u8> {
+        proto::Envelope {
+            r#type: Some(proto::envelope::Type::PrekeyMessage as i32),
+            source_service_id_binary: source.map(binary),
+            source_device_id: Some(1),
+            destination_service_id_binary: Some(binary(destination)),
+            client_timestamp: Some(42),
+            content: Some(content),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn note_body(decoded: Option<Envelope>) -> String {
+        match decoded {
+            Some(Envelope::SyncMessage(SyncMessage::Sent {
+                destination: Some(Recipient::SelfSync),
+                body: Some(body),
+                ..
+            })) => body,
+            other => panic!("expected a Note-to-Self sync, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn note_to_self_with_only_binary_service_ids_is_decoded() {
+        let (tmp, client, batch) = linked_client(IdentityKind::Aci).await;
+        let content = note_to_self(&client, &batch, OWN_ACI, OWN_ACI, 10, "remember this").await;
+        let decoded = client
+            .process_envelope(&binary_envelope(content, Some(OWN_ACI), OWN_ACI))
+            .await
+            .unwrap();
+        assert_eq!(note_body(decoded), "remember this");
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn an_envelope_with_no_sender_at_all_is_an_error() {
+        let (tmp, client, batch) = linked_client(IdentityKind::Aci).await;
+        let content = note_to_self(&client, &batch, OWN_ACI, OWN_ACI, 10, "x").await;
+        let err = client
+            .process_envelope(&binary_envelope(content, None, OWN_ACI))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ReceiveError::MissingCredential("source_service_id")));
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_binary_pni_destination_uses_the_pni_prekeys() {
+        let (tmp, client, batch) = linked_client(IdentityKind::Pni).await;
+        let content = note_to_self(&client, &batch, OWN_ACI, OWN_PNI, 10, "to the number").await;
+        let decoded = client
+            .process_envelope(&binary_envelope(content, Some(OWN_ACI), OWN_PNI))
+            .await
+            .unwrap();
+        assert_eq!(note_body(decoded), "to the number");
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn the_last_resort_kyber_prekey_opens_more_than_one_session() {
+        let (tmp, client, batch) = linked_client(IdentityKind::Aci).await;
+        for (seed, body) in [(10, "first"), (11, "second")] {
+            // Each sender has its own identity key, so give each its own address.
+            let sender = format!("{seed}000000-0000-0000-0000-000000000000");
+            let content = note_to_self(&client, &batch, &sender, OWN_ACI, seed, body).await;
+            let decoded = client
+                .process_envelope(&binary_envelope(content, Some(&sender), OWN_ACI))
+                .await
+                .unwrap();
+            assert_eq!(note_body(decoded), body);
+        }
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_prekey_message_is_refused() {
+        let (tmp, client, batch) = linked_client(IdentityKind::Aci).await;
+        let content = note_to_self(&client, &batch, OWN_ACI, OWN_ACI, 10, "once").await;
+        let envelope = binary_envelope(content, Some(OWN_ACI), OWN_ACI);
+        client.process_envelope(&envelope).await.unwrap();
+        sqlx::query("DELETE FROM sessions")
+            .execute(client.store().pool())
+            .await
+            .unwrap();
+        let err = client.process_envelope(&envelope).await.unwrap_err();
+        assert!(err.to_string().contains("reused base key"), "{err}");
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_missing_last_resort_key_is_noticed_per_identity() {
+        let (tmp, client, _) = linked_client(IdentityKind::Aci).await;
+        let store = client.store();
+        assert!(has_current_kyber_prekey(store.pool(), IdentityKind::Aci).await.unwrap());
+        // The older batch's key surviving must not hide that the newest is gone.
+        let mut rng = ChaCha20Rng::seed_from_u64(2);
+        let newest = generate_batch(&mut rng, &store, IdentityKind::Aci, 101).await.unwrap();
+        persist_batch(&store, &newest, IdentityKind::Aci).await.unwrap();
+        sqlx::query("DELETE FROM kyber_prekeys WHERE id = ?")
+            .bind(newest.kyber_prekey_id as i64)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!has_current_kyber_prekey(store.pool(), IdentityKind::Aci).await.unwrap());
+        drop(tmp);
+    }
+
+    #[test]
+    fn a_string_service_id_still_works_when_there_is_no_binary_one() {
+        assert_eq!(wire_service_id(Some(OWN_ACI), None).as_deref(), Some(OWN_ACI));
+        assert_eq!(wire_service_id(Some(""), None), None);
+        assert_eq!(wire_service_id(None, Some(&[1, 2, 3])), None);
+        assert_eq!(wire_service_id(None, Some(&binary(OWN_PNI))).as_deref(), Some(OWN_PNI));
+    }
+}

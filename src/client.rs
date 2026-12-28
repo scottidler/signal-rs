@@ -269,9 +269,10 @@ impl Client {
                                 "run_receive_loop: dropping envelope after decrypt failure: {e}; \
                                  connection remains open per design contract"
                             );
-                            // Ack with 400 so the server marks the message as
-                            // processed; we cannot do anything further with a
-                            // garbled envelope.
+                            // The server deletes a message only on a 2xx, so
+                            // this one comes back on every connect until it
+                            // expires there. That keeps it recoverable by a
+                            // later release that can read it.
                             let _ = send_ack(http::StatusCode::BAD_REQUEST);
                         }
                     }
@@ -351,7 +352,7 @@ impl Client {
         };
 
         // Both unsealed and sealed sender paths route by the wire's
-        // `destination_service_id` (tag 13) and need the local
+        // destination service id and need the local
         // ProtocolAddress + scoped stores. Compute up front; both
         // branches consume them.
         let local_aci = self
@@ -361,8 +362,12 @@ impl Client {
             .await?
             .ok_or(ReceiveError::MissingCredential("aci"))?;
         let local_pni = self.inner.store.get_pni().await?;
+        let destination_service_id = wire_service_id(
+            wire.destination_service_id.as_deref(),
+            wire.destination_service_id_binary.as_deref(),
+        );
         let (identity_kind, local_service_id) =
-            route_envelope_to_identity(wire.destination_service_id.as_deref(), &local_aci, local_pni.as_deref());
+            route_envelope_to_identity(destination_service_id.as_deref(), &local_aci, local_pni.as_deref());
         let local_device_id = device_id_from_u32(self.inner.identity.device_id)?;
         let local_address = ProtocolAddress::new(local_service_id.clone(), local_device_id);
         debug!(
@@ -394,11 +399,11 @@ impl Client {
                     }
                     _ => unreachable!("outer arm restricts to these two variants"),
                 };
-                let source_service_id = wire
-                    .source_service_id
-                    .as_deref()
-                    .ok_or(ReceiveError::MissingCredential("source_service_id"))?
-                    .to_string();
+                let source_service_id = wire_service_id(
+                    wire.source_service_id.as_deref(),
+                    wire.source_service_id_binary.as_deref(),
+                )
+                .ok_or(ReceiveError::MissingCredential("source_service_id"))?;
                 let source_device = wire.source_device_id.unwrap_or(1);
                 let remote_address =
                     ProtocolAddress::new(source_service_id.clone(), device_id_from_u32(source_device)?);
@@ -509,13 +514,29 @@ impl Client {
     }
 }
 
+/// Read a service id off an inbound envelope as its standard string form.
+/// Signal-Server sends only the binary field (it reserved the string tags),
+/// so the string is a fallback for older envelopes.
+pub(crate) fn wire_service_id(string: Option<&str>, binary: Option<&[u8]>) -> Option<String> {
+    debug!(
+        "wire_service_id: has_string={} binary_len={:?}",
+        string.is_some(),
+        binary.map(<[u8]>::len)
+    );
+    binary
+        .and_then(libsignal_protocol::ServiceId::parse_from_service_id_binary)
+        .map(|id| id.service_id_string())
+        .or_else(|| string.filter(|s| !s.is_empty()).map(str::to_string))
+}
+
 /// Decide which local identity an inbound envelope is addressed to,
 /// and what `local_service_id` to construct the libsignal-protocol
 /// `local_address` from.
 ///
-/// The wire envelope's `destination_service_id` (proto tag 13) is set
-/// by Signal-Server on every delivery; this routes by string-comparing
-/// it against the persisted ACI / PNI strings. Forward-compatible to
+/// Signal-Server sets the destination on every delivery (see
+/// [`wire_service_id`]); this routes by string-comparing it against the
+/// persisted ACI / PNI strings. The provisioning message stores the PNI
+/// as a bare UUID while the wire form carries a `PNI:` prefix. Forward-compatible to
 /// sealed sender (the same field is present on UNIDENTIFIED_SENDER
 /// envelopes once we add handling for that type).
 ///
@@ -539,7 +560,7 @@ pub(crate) fn route_envelope_to_identity(
         destination_service_id, local_aci, local_pni
     );
     match (destination_service_id, local_pni) {
-        (Some(d), Some(pni)) if d == pni => (IdentityKind::Pni, d.to_string()),
+        (Some(d), Some(pni)) if bare_pni(d) == bare_pni(pni) => (IdentityKind::Pni, d.to_string()),
         (Some(d), _) if d == local_aci => (IdentityKind::Aci, local_aci.to_string()),
         (Some(d), _) => {
             warn!(
@@ -553,6 +574,10 @@ pub(crate) fn route_envelope_to_identity(
             (IdentityKind::Aci, local_aci.to_string())
         }
     }
+}
+
+fn bare_pni(service_id: &str) -> &str {
+    service_id.strip_prefix("PNI:").unwrap_or(service_id)
 }
 
 /// Strip Signal's plaintext padding before protobuf decode. Signal pads
@@ -981,8 +1006,15 @@ impl Client {
             "maybe_replenish_one_identity: identity={:?} server_count(ec={}, pq={}) watermark={}",
             identity_kind, counts.ec, counts.pq, PREKEY_LOW_WATERMARK
         );
-        if counts.ec >= PREKEY_LOW_WATERMARK {
+        let has_last_resort = has_current_kyber_prekey(self.inner.store.pool(), identity_kind).await?;
+        if counts.ec >= PREKEY_LOW_WATERMARK && has_last_resort {
             return Ok(());
+        }
+        if !has_last_resort {
+            warn!(
+                "maybe_replenish_one_identity: identity={:?} has no private key for its uploaded kyber prekey; replacing the batch",
+                identity_kind
+            );
         }
 
         generate_upload_persist(rng, &self.inner.store, identity_kind, next_id)
@@ -995,6 +1027,28 @@ impl Client {
         );
         Ok(())
     }
+}
+
+/// Whether the store still holds the Kyber prekey of the newest uploaded
+/// batch. Releases up to v0.2.6 deleted it on first use while the server kept
+/// handing it out, which made every later new session undecryptable.
+/// `generate_batch` gives the Kyber prekey the id after the signed one.
+pub(crate) async fn has_current_kyber_prekey(
+    pool: &sqlx::SqlitePool,
+    identity_kind: crate::crypto::prekeys::IdentityKind,
+) -> Result<bool, StoreError> {
+    debug!("has_current_kyber_prekey: identity={identity_kind:?}");
+    let kind = identity_kind.as_db_str();
+    let row: (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM kyber_prekeys WHERE identity_kind = ? \
+         AND id = (SELECT MAX(id) + 1 FROM signed_prekeys WHERE identity_kind = ?))",
+    )
+    .bind(kind)
+    .bind(kind)
+    .fetch_one(pool)
+    .await?;
+    debug!("has_current_kyber_prekey: identity={identity_kind:?} found={}", row.0);
+    Ok(row.0)
 }
 
 /// Convert a `u32` device id loaded from storage into libsignal's
